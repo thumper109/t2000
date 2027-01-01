@@ -46,9 +46,10 @@ t2000/
 │   ├── org.t2000.t2000.desktop # Linux desktop launcher template
 │   └── org.t2000.t2000.appdata.xml # AppStream metadata for AppImage packaging
 ├── scripts/
-│   └── build-appimage.sh      # Linux AppImage packager (local & CI)
+│   ├── build-appimage.sh      # Linux AppImage packager (local & CI)
+│   └── build-macos-dmg.sh     # macOS .app bundle & Universal DMG packager
 ├── .github/workflows/
-│   └── release.yml            # Builds & publishes Linux AppImage on v* tags
+│   └── release.yml            # Builds & publishes Linux AppImage + macOS DMG on v* tags
 ├── Cargo.toml
 ├── CHANGELOG.md
 ├── LICENSE                    # GNU General Public License v3.0
@@ -85,7 +86,20 @@ t2000/
 
 Requires Rust 1.80+ (`cargo`).
 
-### macOS
+### macOS (DMG)
+
+Download `T2000-*-macos-universal.dmg` (Apple Silicon & Intel) from [GitHub Releases](https://github.com/thumper109/t2000/releases), open it, and drag **T2000.app** into **Applications**.
+
+*(Alpha builds are ad-hoc signed rather than Apple notarized — on first launch, right-click **T2000.app → Open**, or run `xattr -cr /Applications/T2000.app`.)*
+
+To build a macOS DMG locally on macOS:
+
+```bash
+./scripts/build-macos-dmg.sh              # Native host architecture
+./scripts/build-macos-dmg.sh --universal  # Universal (Apple Silicon + Intel)
+```
+
+### macOS (Build from Source)
 
 ```bash
 cargo build --release
