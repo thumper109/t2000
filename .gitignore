@@ -1,0 +1,15 @@
+# Rust / Cargo
+/target/
+
+# Packaging / build artifacts
+/dist/
+/build/
+*.dmg
+*.AppImage
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
+._*
+*.swp
