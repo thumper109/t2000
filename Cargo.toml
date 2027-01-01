@@ -1,9 +1,11 @@
 [package]
 name = "t2000"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 edition = "2021"
+authors = ["Antigravity", "Randall Crook"]
 license = "GPL-3.0-or-later"
 description = "Cross-platform VT100/VT220/XTerm terminal emulator focused on serial communications"
+homepage = "https://github.com/thumper109/t2000"
 repository = "https://github.com/thumper109/t2000"
 keywords = ["terminal", "serial", "vt100", "vt220", "xterm"]
 categories = ["command-line-utilities", "hardware-support", "gui"]

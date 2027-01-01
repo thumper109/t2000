@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>org.t2000.t2000</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <name>T2000</name>
+  <summary>Cross-platform VT100/VT220/XTerm serial terminal emulator</summary>
+  <description>
+    <p>
+      T2000 is a fast VT100, VT220, and XTerm terminal emulator written in Rust,
+      purpose-built for serial communications with retro computers, embedded hardware,
+      microcontroller consoles, and network equipment.
+    </p>
+    <p>
+      Features include multi-tab serial sessions, live modem line controls and indicators
+      (DTR/RTS/CTS/DSR/DCD/RI), hardware and software flow control, driverless USB-serial
+      support, session logging, a live Hex/ASCII wire inspector, saved profiles, and
+      built-in ASCII, XMODEM, YMODEM, and ZMODEM file transfers.
+    </p>
+  </description>
+  <launchable type="desktop-id">org.t2000.t2000.desktop</launchable>
+  <url type="homepage">https://github.com/thumper109/t2000</url>
+  <url type="bugtracker">https://github.com/thumper109/t2000/issues</url>
+  <developer id="org.t2000">
+    <name>Antigravity &amp; Randall Crook</name>
+  </developer>
+  <provides>
+    <binary>t2000</binary>
+  </provides>
+  <releases>
+    <release version="0.1.0-alpha.1" date="2027-01-01">
+      <description>
+        <p>First public alpha preview with VT100/VT220/XTerm emulation, serial/USB-serial support, and ASCII/XMODEM/YMODEM/ZMODEM file transfers.</p>
+      </description>
+    </release>
+  </releases>
+</component>

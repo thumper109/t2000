@@ -3,9 +3,10 @@
 //! Multi-tab native GPU GUI for T2000 built on `eframe` / `egui`.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use directories::UserDirs;
 use eframe::egui::{
     self, Align2, Color32, Key, Pos2, Rect, RichText, Stroke, Vec2,
 };
@@ -30,13 +31,14 @@ use crate::terminal::input::{
 };
 use crate::terminal::TerminalEmulator;
 use crate::transfer::ascii::{AsciiSendOptions, AsciiSender};
-use crate::transfer::xmodem::{XmodemReceiver, XmodemSender};
-use crate::transfer::zmodem::ZmodemDetector;
+use crate::transfer::xmodem::{XmodemReceiver, XmodemSender, YmodemReceiver};
+use crate::transfer::zmodem::{ZmodemDetector, ZmodemReceiver, ZmodemSender};
 use crate::transfer::{TransferProgress, TransferProtocol, TransferStatus};
 
 const DEFAULT_FG: (u8, u8, u8) = (220, 226, 232);
 const DEFAULT_BG: (u8, u8, u8) = (18, 21, 26);
 const TERMINAL_PADDING: Vec2 = Vec2::new(8.0, 6.0);
+const APP_ICON_PNG: &[u8] = include_bytes!("../assets/t2000-icon-256.png");
 
 const VT_LAYOUT_PRESETS: &[(&str, usize, usize)] = &[
     ("80 × 25 (VT220 Default)", 80, 25),
@@ -67,6 +69,17 @@ enum ActiveTransfer {
         receiver: XmodemReceiver,
         dest_path: PathBuf,
     },
+    YmodemRecv {
+        receiver: YmodemReceiver,
+        dest_dir: PathBuf,
+        saved_files: Vec<String>,
+    },
+    ZmodemSend(ZmodemSender),
+    ZmodemRecv {
+        receiver: ZmodemReceiver,
+        dest_dir: PathBuf,
+        saved_files: Vec<String>,
+    },
 }
 
 impl ActiveTransfer {
@@ -75,6 +88,9 @@ impl ActiveTransfer {
             ActiveTransfer::Ascii(s) => &s.progress,
             ActiveTransfer::XmodemSend(s) => &s.progress,
             ActiveTransfer::XmodemRecv { receiver, .. } => &receiver.progress,
+            ActiveTransfer::YmodemRecv { receiver, .. } => &receiver.progress,
+            ActiveTransfer::ZmodemSend(s) => &s.progress,
+            ActiveTransfer::ZmodemRecv { receiver, .. } => &receiver.progress,
         }
     }
 
@@ -83,6 +99,23 @@ impl ActiveTransfer {
             ActiveTransfer::Ascii(s) => s.is_active(),
             ActiveTransfer::XmodemSend(s) => s.is_active(),
             ActiveTransfer::XmodemRecv { receiver, .. } => receiver.is_active(),
+            ActiveTransfer::YmodemRecv { receiver, .. } => receiver.is_active(),
+            ActiveTransfer::ZmodemSend(s) => s.is_active(),
+            ActiveTransfer::ZmodemRecv { receiver, .. } => receiver.is_active(),
+        }
+    }
+
+    fn cancel(&mut self) -> Vec<u8> {
+        match self {
+            ActiveTransfer::Ascii(s) => {
+                s.cancel();
+                Vec::new()
+            }
+            ActiveTransfer::XmodemSend(s) => s.cancel(),
+            ActiveTransfer::XmodemRecv { receiver, .. } => receiver.cancel(),
+            ActiveTransfer::YmodemRecv { receiver, .. } => receiver.cancel(),
+            ActiveTransfer::ZmodemSend(s) => s.cancel(),
+            ActiveTransfer::ZmodemRecv { receiver, .. } => receiver.cancel(),
         }
     }
 }
@@ -226,16 +259,54 @@ impl SessionTab {
         }
     }
 
-    fn poll_io(&mut self) {
-        // Drive active ASCII sender timer
-        if let Some(ActiveTransfer::Ascii(ref mut sender)) = self.transfer {
-            let chunk = sender.poll_tx(Instant::now());
-            if !chunk.is_empty() {
-                self.hex.record(Direction::Tx, &chunk);
-                if let Some(ref sess) = self.session {
-                    sess.send(chunk);
+    fn poll_io(&mut self, download_dir: &Path, zmodem_auto_receive: bool) {
+        let now = Instant::now();
+
+        // Drive periodic transfer timers (ASCII pacing, X/YMODEM re-polling, ZMODEM streaming & timeouts).
+        let mut tick_tx = Vec::new();
+        let mut tick_status: Option<String> = None;
+        if let Some(ref mut xfer) = self.transfer {
+            let was_active = xfer.is_active();
+            match xfer {
+                ActiveTransfer::Ascii(sender) => {
+                    tick_tx = sender.poll_tx(now);
                 }
+                ActiveTransfer::XmodemRecv { receiver, .. } => {
+                    tick_tx = receiver.poll_tick(now);
+                }
+                ActiveTransfer::YmodemRecv { receiver, .. } => {
+                    tick_tx = receiver.poll_tick(now);
+                }
+                ActiveTransfer::ZmodemSend(sender) => {
+                    tick_tx = sender.poll_tx(now);
+                }
+                ActiveTransfer::ZmodemRecv {
+                    receiver,
+                    dest_dir,
+                    saved_files,
+                } => {
+                    tick_tx = receiver.poll_tick(now);
+                    if was_active && receiver.progress.status == TransferStatus::Completed {
+                        tick_status = Some(format!(
+                            "ZMODEM received {} file(s) -> {}",
+                            saved_files.len(),
+                            dest_dir.display()
+                        ));
+                    }
+                }
+                ActiveTransfer::XmodemSend(_) => {}
             }
+        }
+        if !tick_tx.is_empty() {
+            self.hex.record(Direction::Tx, &tick_tx);
+            if let Some(ref sess) = self.session {
+                sess.send(tick_tx);
+            }
+        }
+        if let Some(msg) = tick_status {
+            self.status_message = Some(msg);
+            self.zmodem_noticed = false;
+            self.zmodem_detector.reset();
         }
 
         let events = match self.session {
@@ -252,16 +323,25 @@ impl SessionTab {
                         log.write_rx(&data);
                     }
 
-                    // If an XMODEM/YMODEM transfer owns the wire, route RX there.
+                    // If an XMODEM/YMODEM/ZMODEM transfer owns the wire, route RX there.
                     let mut consumed_by_transfer = false;
                     let mut tx_reply = Vec::new();
-                    let mut finish_recv: Option<(PathBuf, Vec<u8>)> = None;
+                    let mut finish_xmodem_recv: Option<(PathBuf, Vec<u8>)> = None;
+                    let mut ymodem_new_files: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+                    let mut transfer_status_msg: Option<String> = None;
+                    let mut reset_zmodem_detector = false;
 
                     if let Some(ref mut xfer) = self.transfer {
                         match xfer {
                             ActiveTransfer::XmodemSend(sender) if sender.is_active() => {
                                 tx_reply = sender.on_rx(&data);
                                 consumed_by_transfer = true;
+                                if sender.progress.status == TransferStatus::Completed {
+                                    transfer_status_msg = Some(format!(
+                                        "Sent {} ({} bytes)",
+                                        sender.progress.filename, sender.progress.bytes_transferred
+                                    ));
+                                }
                             }
                             ActiveTransfer::XmodemRecv {
                                 receiver,
@@ -270,8 +350,62 @@ impl SessionTab {
                                 tx_reply = receiver.on_rx(&data);
                                 consumed_by_transfer = true;
                                 if receiver.progress.status == TransferStatus::Completed {
-                                    finish_recv =
+                                    finish_xmodem_recv =
                                         Some((dest_path.clone(), receiver.received.clone()));
+                                }
+                            }
+                            ActiveTransfer::YmodemRecv {
+                                receiver,
+                                dest_dir,
+                                saved_files,
+                            } if receiver.is_active() => {
+                                tx_reply = receiver.on_rx(&data);
+                                consumed_by_transfer = true;
+                                for f in receiver.take_completed_files() {
+                                    let out_path = dest_dir.join(&f.filename);
+                                    saved_files.push(f.filename);
+                                    ymodem_new_files.push((out_path, f.data));
+                                }
+                                if receiver.progress.status == TransferStatus::Completed {
+                                    transfer_status_msg = Some(format!(
+                                        "YMODEM received {} file(s) -> {}",
+                                        saved_files.len(),
+                                        dest_dir.display()
+                                    ));
+                                }
+                            }
+                            ActiveTransfer::ZmodemSend(sender) if sender.is_active() => {
+                                tx_reply = sender.on_rx(&data);
+                                consumed_by_transfer = true;
+                                if sender.progress.status == TransferStatus::Completed {
+                                    transfer_status_msg = Some(format!(
+                                        "ZMODEM sent {} file(s)",
+                                        sender.files_total()
+                                    ));
+                                    reset_zmodem_detector = true;
+                                }
+                            }
+                            ActiveTransfer::ZmodemRecv {
+                                receiver,
+                                dest_dir,
+                                saved_files,
+                            } if receiver.is_active() => {
+                                tx_reply = receiver.on_rx(&data);
+                                consumed_by_transfer = true;
+                                for f in receiver.take_completed_files() {
+                                    saved_files.push(f.filename.clone());
+                                    transfer_status_msg = Some(format!(
+                                        "ZMODEM saved {} ({} bytes)",
+                                        f.filename, f.bytes_written
+                                    ));
+                                }
+                                if receiver.progress.status == TransferStatus::Completed {
+                                    transfer_status_msg = Some(format!(
+                                        "ZMODEM received {} file(s) -> {}",
+                                        saved_files.len(),
+                                        dest_dir.display()
+                                    ));
+                                    reset_zmodem_detector = true;
                                 }
                             }
                             _ => {}
@@ -285,7 +419,7 @@ impl SessionTab {
                         }
                     }
 
-                    if let Some((path, bytes)) = finish_recv {
+                    if let Some((path, bytes)) = finish_xmodem_recv {
                         match fs::write(&path, &bytes) {
                             Ok(()) => {
                                 self.status_message = Some(format!(
@@ -301,12 +435,63 @@ impl SessionTab {
                         }
                     }
 
+                    for (path, bytes) in ymodem_new_files {
+                        if let Some(parent) = path.parent() {
+                            let _ = fs::create_dir_all(parent);
+                        }
+                        match fs::write(&path, &bytes) {
+                            Ok(()) => {
+                                self.status_message = Some(format!(
+                                    "YMODEM saved {} ({} bytes)",
+                                    path.file_name()
+                                        .and_then(|s| s.to_str())
+                                        .unwrap_or("file"),
+                                    bytes.len()
+                                ));
+                            }
+                            Err(e) => {
+                                self.status_message =
+                                    Some(format!("Failed saving {}: {}", path.display(), e));
+                            }
+                        }
+                    }
+
+                    if let Some(msg) = transfer_status_msg {
+                        self.status_message = Some(msg);
+                    }
+                    if reset_zmodem_detector {
+                        self.zmodem_noticed = false;
+                        self.zmodem_detector.reset();
+                    }
+
                     if !consumed_by_transfer {
-                        if self.zmodem_detector.feed(&data) && !self.zmodem_noticed {
-                            self.zmodem_noticed = true;
-                            self.status_message = Some(
-                                "ZMODEM ZRQINIT header detected on wire (use Transfer menu)".into(),
-                            );
+                        if self.zmodem_detector.feed(&data) {
+                            if zmodem_auto_receive {
+                                self.zmodem_detector.reset();
+                                self.zmodem_noticed = false;
+                                let recv = ZmodemReceiver::to_directory(download_dir.to_path_buf());
+                                let init = recv.start_bytes();
+                                self.hex.record(Direction::Tx, &init);
+                                if let Some(ref sess) = self.session {
+                                    sess.send(init);
+                                }
+                                self.transfer = Some(ActiveTransfer::ZmodemRecv {
+                                    receiver: recv,
+                                    dest_dir: download_dir.to_path_buf(),
+                                    saved_files: Vec::new(),
+                                });
+                                self.status_message = Some(format!(
+                                    "Auto-receiving ZMODEM -> {}…",
+                                    download_dir.display()
+                                ));
+                                continue;
+                            } else if !self.zmodem_noticed {
+                                self.zmodem_noticed = true;
+                                self.status_message = Some(
+                                    "ZMODEM ZRQINIT header detected (use Transfer → Receive ZMODEM…)"
+                                        .into(),
+                                );
+                            }
                         }
                         self.terminal.feed(&data);
                         let replies = self.terminal.take_responses();
@@ -425,12 +610,16 @@ pub struct T2000App {
     save_profile_include_pos: bool,
     serial_setup_open: bool,
     font_picker_open: bool,
+    about_open: bool,
+    about_icon_tex: Option<egui::TextureHandle>,
     font_search: String,
     always_show_tab_bar: bool,
     hex_panel_gen: u64,
     pending_resize: Option<PendingWindowResize>,
     last_window_title: String,
     last_blink: Instant,
+    download_dir: PathBuf,
+    zmodem_auto_receive: bool,
 }
 
 impl T2000App {
@@ -445,6 +634,13 @@ impl T2000App {
         if first_tab.config.port.is_empty() {
             first_tab.use_loopback = true;
         }
+        let download_dir = UserDirs::new()
+            .and_then(|u| {
+                u.download_dir()
+                    .map(PathBuf::from)
+                    .or_else(|| Some(u.home_dir().to_path_buf()))
+            })
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
         Self {
             tabs: vec![first_tab],
             active_tab: 0,
@@ -458,6 +654,8 @@ impl T2000App {
             save_profile_include_pos: true,
             serial_setup_open: false,
             font_picker_open: false,
+            about_open: false,
+            about_icon_tex: None,
             font_search: String::new(),
             always_show_tab_bar: false,
             hex_panel_gen: 0,
@@ -471,6 +669,8 @@ impl T2000App {
             }),
             last_window_title: String::new(),
             last_blink: Instant::now(),
+            download_dir,
+            zmodem_auto_receive: true,
         }
     }
 
@@ -620,7 +820,7 @@ impl eframe::App for T2000App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // Poll all tabs so background serial sessions stay live and logged.
         for tab in &mut self.tabs {
-            tab.poll_io();
+            tab.poll_io(&self.download_dir, self.zmodem_auto_receive);
         }
         // Keep serial RX/modem LEDs responsive.
         ctx.request_repaint_after(Duration::from_millis(16));
@@ -646,6 +846,7 @@ impl eframe::App for T2000App {
         let mut refresh_fonts_clicked = false;
         let mut browse_font_clicked = false;
         let mut open_font_picker = false;
+        let mut open_about = false;
         let mut open_save_profile = false;
         let mut open_serial_setup = false;
         let mut load_profile: Option<ConnectionProfile> = None;
@@ -1046,6 +1247,33 @@ impl eframe::App for T2000App {
                                 ui.close_menu();
                             }
                         }
+                        if ui.button("Send ZMODEM…").clicked() {
+                            if let Some(paths) = rfd::FileDialog::new().pick_files() {
+                                if !paths.is_empty() {
+                                    match ZmodemSender::from_paths(&paths) {
+                                        Ok(sender) => {
+                                            let start = sender.start_bytes();
+                                            let count = sender.files_total();
+                                            tab.hex.record(Direction::Tx, &start);
+                                            if let Some(ref sess) = tab.session {
+                                                sess.send(start);
+                                            }
+                                            tab.transfer =
+                                                Some(ActiveTransfer::ZmodemSend(sender));
+                                            tab.status_message = Some(format!(
+                                                "ZMODEM sending {} file(s) (waiting for ZRINIT)…",
+                                                count
+                                            ));
+                                        }
+                                        Err(e) => {
+                                            tab.status_message =
+                                                Some(format!("ZMODEM open error: {}", e));
+                                        }
+                                    }
+                                }
+                            }
+                            ui.close_menu();
+                        }
                         ui.separator();
                         if ui.button("Receive XMODEM (CRC-16)…").clicked() {
                             if let Some(path) = rfd::FileDialog::new()
@@ -1059,6 +1287,7 @@ impl eframe::App for T2000App {
                                     .to_string();
                                 let recv = XmodemReceiver::new(fname, true);
                                 let start = recv.start_bytes();
+                                tab.hex.record(Direction::Tx, &start);
                                 tab.transfer = Some(ActiveTransfer::XmodemRecv {
                                     receiver: recv,
                                     dest_path: path,
@@ -1066,10 +1295,82 @@ impl eframe::App for T2000App {
                                 if let Some(ref sess) = tab.session {
                                     sess.send(start);
                                 }
+                                tab.status_message =
+                                    Some("Waiting for remote XMODEM sender…".into());
+                            }
+                            ui.close_menu();
+                        }
+                        if ui.button("Receive YMODEM…").clicked() {
+                            if let Some(dir) = rfd::FileDialog::new()
+                                .set_directory(&self.download_dir)
+                                .pick_folder()
+                            {
+                                self.download_dir = dir.clone();
+                                let recv = YmodemReceiver::new();
+                                let start = recv.start_bytes();
+                                tab.hex.record(Direction::Tx, &start);
+                                tab.transfer = Some(ActiveTransfer::YmodemRecv {
+                                    receiver: recv,
+                                    dest_dir: dir.clone(),
+                                    saved_files: Vec::new(),
+                                });
+                                if let Some(ref sess) = tab.session {
+                                    sess.send(start);
+                                }
+                                tab.status_message = Some(format!(
+                                    "Waiting for remote YMODEM sender -> {}…",
+                                    dir.display()
+                                ));
+                            }
+                            ui.close_menu();
+                        }
+                        if ui.button("Receive ZMODEM…").clicked() {
+                            if let Some(dir) = rfd::FileDialog::new()
+                                .set_directory(&self.download_dir)
+                                .pick_folder()
+                            {
+                                self.download_dir = dir.clone();
+                                tab.zmodem_detector.reset();
+                                tab.zmodem_noticed = false;
+                                let recv = ZmodemReceiver::to_directory(dir.clone());
+                                let start = recv.start_bytes();
+                                tab.hex.record(Direction::Tx, &start);
+                                tab.transfer = Some(ActiveTransfer::ZmodemRecv {
+                                    receiver: recv,
+                                    dest_dir: dir.clone(),
+                                    saved_files: Vec::new(),
+                                });
+                                if let Some(ref sess) = tab.session {
+                                    sess.send(start);
+                                }
+                                tab.status_message = Some(format!(
+                                    "Waiting for remote ZMODEM sender -> {}…",
+                                    dir.display()
+                                ));
                             }
                             ui.close_menu();
                         }
                     });
+                    ui.separator();
+                    ui.checkbox(&mut self.zmodem_auto_receive, "Auto-Receive ZMODEM")
+                        .on_hover_text(
+                            "Automatically start ZMODEM receive when remote sends ZRQINIT (**\\x18B00)",
+                        );
+                    if ui
+                        .button("Download Folder…")
+                        .on_hover_text(format!("Current: {}", self.download_dir.display()))
+                        .clicked()
+                    {
+                        if let Some(dir) = rfd::FileDialog::new()
+                            .set_directory(&self.download_dir)
+                            .pick_folder()
+                        {
+                            self.download_dir = dir.clone();
+                            tab.status_message =
+                                Some(format!("Download folder: {}", dir.display()));
+                        }
+                        ui.close_menu();
+                    }
                     if !locked {
                         ui.separator();
                         ui.label(RichText::new("Connect to a port to transfer files").weak());
@@ -1195,6 +1496,14 @@ impl eframe::App for T2000App {
                     }
                 });
 
+                // Help Menu
+                ui.menu_button("Help", |ui| {
+                    if ui.button("About T2000…").clicked() {
+                        open_about = true;
+                        ui.close_menu();
+                    }
+                });
+
                 // Compact right-aligned connection toggle & logging indicator
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if locked {
@@ -1246,6 +1555,9 @@ impl eframe::App for T2000App {
         }
         if open_font_picker {
             self.font_picker_open = true;
+        }
+        if open_about {
+            self.about_open = true;
         }
         if add_tab_clicked {
             self.add_tab();
@@ -1465,10 +1777,16 @@ impl eframe::App for T2000App {
                     }
                 }
                 if cancel_xfer {
-                    if let Some(ActiveTransfer::XmodemSend(ref mut s)) = tab.transfer {
-                        let can = s.cancel();
-                        if let Some(ref sess) = tab.session {
-                            sess.send(can);
+                    if let Some(ref mut xfer) = tab.transfer {
+                        if xfer.is_active() {
+                            let can = xfer.cancel();
+                            if !can.is_empty() {
+                                tab.hex.record(Direction::Tx, &can);
+                                if let Some(ref sess) = tab.session {
+                                    sess.send(can);
+                                }
+                            }
+                            tab.status_message = Some("Transfer cancelled".into());
                         }
                     }
                     tab.transfer = None;
@@ -1994,12 +2312,147 @@ impl eframe::App for T2000App {
             }
         }
 
+        // --- About T2000 Modal ---
+        if self.about_open {
+            if self.about_icon_tex.is_none() {
+                if let Ok(icon) = eframe::icon_data::from_png_bytes(APP_ICON_PNG) {
+                    let color_img = egui::ColorImage::from_rgba_unmultiplied(
+                        [icon.width as usize, icon.height as usize],
+                        &icon.rgba,
+                    );
+                    self.about_icon_tex = Some(ctx.load_texture(
+                        "t2000_about_icon",
+                        color_img,
+                        egui::TextureOptions::LINEAR,
+                    ));
+                }
+            }
+
+            let mut open = self.about_open;
+            let mut close_modal = false;
+            let version = env!("CARGO_PKG_VERSION");
+            let repo = env!("CARGO_PKG_REPOSITORY");
+            let build_info = format!(
+                "T2000 v{} ({}/{})",
+                version,
+                std::env::consts::OS,
+                std::env::consts::ARCH
+            );
+
+            egui::Window::new("About T2000")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                .default_width(420.0)
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        if let Some(ref tex) = self.about_icon_tex {
+                            ui.add(
+                                egui::Image::new(tex)
+                                    .fit_to_exact_size(Vec2::splat(64.0)),
+                            );
+                            ui.add_space(6.0);
+                        }
+                        ui.vertical(|ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("T2000")
+                                        .strong()
+                                        .size(22.0)
+                                        .color(Color32::from_rgb(120, 210, 255)),
+                                );
+                                ui.label(
+                                    RichText::new(format!("v{}", version))
+                                        .monospace()
+                                        .size(13.0)
+                                        .color(Color32::from_rgb(245, 200, 105)),
+                                );
+                            });
+                            ui.label("VT100 / VT220 / XTerm Serial Terminal Emulator");
+                            ui.label(
+                                RichText::new(
+                                    "Alpha release for community testing — feedback welcome!",
+                                )
+                                .weak()
+                                .size(11.5),
+                            );
+                        });
+                    });
+
+                    ui.separator();
+
+                    egui::Grid::new("t2000_about_credits_grid")
+                        .num_columns(2)
+                        .spacing([14.0, 6.0])
+                        .show(ui, |ui| {
+                            ui.label(RichText::new("High-Level Design:").strong());
+                            ui.label("Randall Crook");
+                            ui.end_row();
+
+                            ui.label(RichText::new("Author:").strong());
+                            ui.label("Antigravity");
+                            ui.end_row();
+
+                            ui.label(RichText::new("License:").strong());
+                            ui.label("GNU GPL v3.0 or later (GPL-3.0-or-later)");
+                            ui.end_row();
+
+                            ui.label(RichText::new("Platform:").strong());
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} / {}",
+                                    std::env::consts::OS,
+                                    std::env::consts::ARCH
+                                ))
+                                .monospace(),
+                            );
+                            ui.end_row();
+
+                            if !repo.is_empty() {
+                                ui.label(RichText::new("Repository:").strong());
+                                ui.hyperlink_to(repo, repo);
+                                ui.end_row();
+                            }
+                        });
+
+                    ui.separator();
+                    ui.label(
+                        RichText::new(
+                            "Features: VT100/VT220/XTerm • Native & Driverless USB-Serial \
+                             (PL2303, CP210x, FTDI) • ASCII / XMODEM / YMODEM / ZMODEM",
+                        )
+                        .weak()
+                        .size(11.0),
+                    );
+                    ui.add_space(6.0);
+
+                    ui.horizontal(|ui| {
+                        if ui.button("Copy Build Info").clicked() {
+                            ctx.copy_text(build_info.clone());
+                            self.tabs[self.active_tab].status_message =
+                                Some(format!("Copied: {}", build_info));
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("Close").clicked() {
+                                close_modal = true;
+                            }
+                        });
+                    });
+                });
+
+            self.about_open = open && !close_modal;
+        }
+
         // Ensure the active tab's chosen terminal font is installed in egui before rendering.
         self.sync_active_font(ctx);
 
         // --- Central Terminal Viewport ---
         let blink_on = (self.last_blink.elapsed().as_millis() / 530) % 2 == 0;
-        let modal_open = self.save_profile_open || self.serial_setup_open || self.font_picker_open;
+        let modal_open = self.save_profile_open
+            || self.serial_setup_open
+            || self.font_picker_open
+            || self.about_open;
         let popup_open = ctx.memory(|m| m.any_popup_open());
         let pending_resize = self.pending_resize;
         let mut next_pending_resize = pending_resize;
@@ -2194,14 +2647,14 @@ impl eframe::App for T2000App {
                             let uy = y + cell_h - 1.5;
                             painter.line_segment(
                                 [Pos2::new(x, uy), Pos2::new(x + cell_w, uy)],
-                                Stroke::new(1.0, fg_color),
+                                Stroke::new(1.0_f32, fg_color),
                             );
                         }
                         if cell.attrs.contains(CellAttrs::STRIKETHROUGH) {
                             let sy = y + cell_h * 0.52;
                             painter.line_segment(
                                 [Pos2::new(x, sy), Pos2::new(x + cell_w, sy)],
-                                Stroke::new(1.0, fg_color),
+                                Stroke::new(1.0_f32, fg_color),
                             );
                         }
                     }

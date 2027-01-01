@@ -258,7 +258,7 @@ pub fn open_usb_session(config: &SerialConfig) -> Result<SerialSession, String> 
                 if let Some(comp) = bulk_in.wait_next_complete(Duration::from_millis(15)) {
                     match comp.status {
                         Ok(()) => {
-                            let raw = comp.buffer.as_ref();
+                            let raw: &[u8] = comp.buffer.as_ref();
                             let payload: &[u8] = if family == UsbChipFamily::Ftdi {
                                 // FTDI prepends 2 modem-status bytes to each USB packet
                                 if raw.len() > 2 { &raw[2..] } else { &[] }

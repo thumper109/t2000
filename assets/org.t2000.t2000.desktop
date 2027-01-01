@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=T2000
+GenericName=Serial Terminal Emulator
+Comment=Cross-platform VT100/VT220/XTerm serial terminal emulator
+Exec=t2000
+Icon=org.t2000.t2000
+Terminal=false
+Categories=System;TerminalEmulator;
+Keywords=serial;terminal;vt100;vt220;xterm;xmodem;ymodem;zmodem;rs232;
+StartupWMClass=org.t2000.t2000
